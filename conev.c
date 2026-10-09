@@ -110,6 +110,11 @@ void del_event(struct poolhd *pool, struct eval *val)
         free(val->host);
         val->host = 0;
     }
+    if (val->dp_own) {
+    	free (val->dp->parts);
+    	free (val->dp);
+    	val->dp = NULL;
+    	}
     close(val->fd);
     val->fd = -1;
     val->mod_iter = pool->iters;

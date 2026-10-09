@@ -5,7 +5,7 @@ CFLAGS += -I. -std=c99 -O2 -Wall -Wno-unused -Wextra -Wno-unused-parameter -peda
 WIN_LDFLAGS = -lws2_32 -lmswsock
 
 HEADERS = conev.h desync.h error.h extend.h kavl.h mpool.h packets.h params.h proxy.h win_service.h
-SRC = packets.c main.c conev.c proxy.c desync.c mpool.c extend.c
+SRC = packets.c main.c conev.c proxy.c desync.c mpool.c extend.c socks5user.c
 WIN_SRC = win_service.c
 
 OBJ = $(SRC:.c=.o)
