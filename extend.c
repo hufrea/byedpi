@@ -625,6 +625,8 @@ int connect_hook(struct poolhd *pool, struct eval *val,
         LOG(LOG_S, "drop connection (addr=%s)\n", straddr(*dst).s);
         return -1;
     }
+    union sockaddr_u *bind_addr = dp->bind ? &dp->baddr : &params.baddr;
+    
     if (dp->out_type) {
         union sockaddr_u out_addr = dp->out_addr;
         
@@ -636,7 +638,7 @@ int connect_hook(struct poolhd *pool, struct eval *val,
             memcpy(&out_addr.in.sin_addr, &dst->in.sin_addr, 
                 sizeof(out_addr) - offsetof(union sockaddr_u, in.sin_addr));
         }
-        int e = create_conn(pool, val, &out_addr, 
+        int e = create_conn(pool, val, bind_addr, &out_addr, 
             dp->out_type == MODE_SOCKS5 ? &on_socks_conn : next);
         if (!e) {
             val->pair->after_conn_cb = next;
@@ -644,7 +646,7 @@ int connect_hook(struct poolhd *pool, struct eval *val,
         }
         return e;
     }
-    return create_conn(pool, val, dst, next);
+    return create_conn(pool, val, bind_addr, dst, next);
 }
 
 

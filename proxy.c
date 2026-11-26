@@ -444,14 +444,14 @@ static int tls_get_addr(
 }
 
     
-static int remote_sock(union sockaddr_u *dst, int type)
+static int remote_sock(const union sockaddr_u *src, union sockaddr_u *dst, int type)
 {
-    if (params.baddr.sa.sa_family == AF_INET6) {
+    if (src->sa.sa_family == AF_INET6) {
         map_fix(dst, 6);
     } else {
         map_fix(dst, 0);
     }
-    if (dst->sa.sa_family != params.baddr.sa.sa_family) {
+    if (dst->sa.sa_family != src->sa.sa_family) {
         LOG(LOG_E, "different addresses family\n");
         return -1;
     }
@@ -473,23 +473,23 @@ static int remote_sock(union sockaddr_u *dst, int type)
             return -1;
         }
     }
-    if (bind(sfd, (struct sockaddr *)&params.baddr, 
-            SA_SIZE(&params.baddr)) < 0) {
-        uniperror("bind");  
-        close(sfd);
-        return -1;
-    }
     return sfd;
 }
 
 
 int create_conn(struct poolhd *pool,
-        struct eval *val, const union sockaddr_u *dst, evcb_t next)
+        struct eval *val, 
+        const union sockaddr_u *src,
+        const union sockaddr_u *dst, evcb_t next)
 {
     union sockaddr_u addr = *dst;
     
-    int sfd = remote_sock(&addr, SOCK_STREAM);
+    int sfd = remote_sock(src, &addr, SOCK_STREAM);
     if (sfd < 0) {
+        return -1;
+    }
+    if (bind(sfd, (struct sockaddr *)src, SA_SIZE(src)) < 0) {
+        uniperror("bind");
         return -1;
     }
     #ifdef __linux__
@@ -557,7 +557,7 @@ static int udp_associate(struct poolhd *pool,
 {
     union sockaddr_u addr = *dst;
     
-    int ufd = remote_sock(&addr, SOCK_DGRAM);
+    int ufd = remote_sock(&params.baddr, &addr, SOCK_DGRAM);
     if (ufd < 0) {
         return -1;
     }
