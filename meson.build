@@ -7,6 +7,7 @@ project(
 		'c_std=c99',
 		'warning_level=2',
 		'optimization=2',
+		'strip=true',
 	],
 )
 
