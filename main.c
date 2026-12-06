@@ -75,6 +75,8 @@ static const char help_text[] = {
     "    -E, --transparent         Transparent proxy mode\n"
     #endif
     "    -c, --max-conn <count>    Connection count limit, default 512\n"
+    "    -C, --connect-to <addr>   Outbound TCP or SOCKS5 proxy\n"
+    "                             socks5://[user:pass@]host:port\n"
     "    -N, --no-domain           Deny domain resolving\n"
     "    -U, --no-udp              Deny UDP association\n"
     "    -I  --conn-ip <ip>        Connection binded IP, default ::\n"
@@ -1293,14 +1295,40 @@ int parse_args(int argc, char **argv)
             dp->rst = 1;
             break;
             
-        case 'C':
-            dp->out_type = get_addr_scheme(optarg, &dp->out_addr);
-            if ((dp->out_type & OUT_SUPPORT) != dp->out_type) {
-                invalid = 1;
+        case 'C': {
+            const char *addr = optarg;
+            const char *at = strrchr(addr, '@');
+            dp->out_user_len = 0;
+            if (at) {
+                static const char scheme[] = "socks5://";
+                if (strncmp(addr, scheme, sizeof(scheme) - 1)) {
+                    invalid = 1;
+                    break;
+                }
+                const char *user = addr + sizeof(scheme) - 1;
+                const char *colon = memchr(user, ':', at - user);
+                if (!colon || colon == user || colon + 1 == at
+                        || colon - user > 255 || at - colon - 1 > 255
+                        || memchr(user, '@', colon - user) || !at[1]) {
+                    invalid = 1;
+                    break;
+                }
+                dp->out_user = user;
+                dp->out_user_len = colon - user;
+                dp->out_pass = colon + 1;
+                dp->out_pass_len = at - colon - 1;
+                addr = at + 1;
             }
-            if (!dp->out_type) dp->out_type = MODE_SOCKS5;
+            memset(&dp->out_addr, 0, sizeof(dp->out_addr));
+            int mode = get_addr_scheme(addr, &dp->out_addr);
+            if (mode < 0 || (mode & OUT_SUPPORT) != mode || (at && mode)) {
+                invalid = 1;
+                break;
+            }
+            dp->out_type = mode ? mode : MODE_SOCKS5;
             params.delay_conn = 1;
             break;
+        }
         
         #ifdef __linux__
         case 'P':
@@ -1319,7 +1347,11 @@ int parse_args(int argc, char **argv)
         }
     }
     if (invalid) {
-        fprintf(stderr, "invalid value: -%c %s\n", rez, optarg);
+        if (rez == 'C') {
+            fprintf(stderr, "invalid value for --connect-to\n");
+        } else {
+            fprintf(stderr, "invalid value: -%c %s\n", rez, optarg);
+        }
         return -1;
     }
     if (all_limited) {

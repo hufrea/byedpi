@@ -125,6 +125,8 @@ struct desync_params {
     
     uint16_t out_type;
     union sockaddr_u out_addr;
+    const char *out_user, *out_pass;
+    uint8_t out_user_len, out_pass_len;
     bool bind;
     union sockaddr_u baddr;
     
