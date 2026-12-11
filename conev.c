@@ -96,6 +96,8 @@ void del_event(struct poolhd *pool, struct eval *val)
         buff_push(pool, val->buff);
         val->buff = 0;
     }
+    free(val->socks);
+    val->socks = 0;
     if (val->sq_buff) {
         buff_push(pool, val->sq_buff);
         val->sq_buff = 0;
