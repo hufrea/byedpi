@@ -20,6 +20,7 @@
     #include <netinet/tcp.h>
     #include <sys/socket.h>
     #include <sys/resource.h>
+    #include <sys/select.h>
     #include <ifaddrs.h>
     
     #define DAEMON
@@ -76,7 +77,8 @@ static const char help_text[] = {
     #endif
     "    -c, --max-conn <count>    Connection count limit, default 512\n"
     "    -C, --connect-to <addr>   Outbound TCP or SOCKS5 proxy\n"
-    "                             socks5://[user:pass@]host:port\n"
+    "                             socks5://[-@]host:port\n"
+    "                             -@ reads one user:password line from stdin\n"
     "    -N, --no-domain           Deny domain resolving\n"
     "    -U, --no-udp              Deny UDP association\n"
     "    -I  --conn-ip <ip>        Connection binded IP, default ::\n"
@@ -731,7 +733,116 @@ void clear_params(char *line, char **argv)
 }
 
 
-int parse_args(int argc, char **argv) 
+/* Read exactly one line so later -@ arguments can use the same stream. */
+static int read_out_credentials(struct desync_params *dp)
+{
+    enum { timeout_ms = 30000 };
+    char line[512]; /* Two 255-byte fields, a colon and an optional CR. */
+    size_t len = 0;
+    #ifdef _WIN32
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD type = GetFileType(input), start = GetTickCount();
+    if (type != FILE_TYPE_PIPE && type != FILE_TYPE_DISK) {
+        return -1;
+    }
+    #else
+    struct timespec start;
+    if (clock_gettime(CLOCK_MONOTONIC, &start)) {
+        return -1;
+    }
+    #endif
+    for (;;) {
+        char ch;
+        #ifdef _WIN32
+        if (GetTickCount() - start >= timeout_ms) {
+            return -1;
+        }
+        DWORD count;
+        if (type == FILE_TYPE_PIPE) {
+            if (!PeekNamedPipe(input, NULL, 0, NULL, &count, NULL)) {
+                if (GetLastError() == ERROR_BROKEN_PIPE) {
+                    break;
+                }
+                return -1;
+            }
+            if (!count) {
+                Sleep(10);
+                continue;
+            }
+        }
+        if (!ReadFile(input, &ch, 1, &count, NULL)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE) {
+                break;
+            }
+            return -1;
+        }
+        #else
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+            return -1;
+        }
+        long remaining = timeout_ms - (now.tv_sec - start.tv_sec) * 1000
+            - (now.tv_nsec - start.tv_nsec) / 1000000;
+        if (remaining <= 0) {
+            return -1;
+        }
+        struct timeval timeout = { remaining / 1000, remaining % 1000 * 1000 };
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(STDIN_FILENO, &readable);
+        int ready = select(STDIN_FILENO + 1, &readable, NULL, NULL, &timeout);
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready <= 0) {
+            return -1;
+        }
+        ssize_t count = read(STDIN_FILENO, &ch, 1);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count < 0) {
+            return -1;
+        }
+        #endif
+        if (!count || ch == '\n') {
+            break;
+        }
+        if (!ch || len == sizeof(line)) {
+            return -1;
+        }
+        line[len++] = ch;
+    }
+    if (len && line[len - 1] == '\r') {
+        len--;
+    }
+    const char *colon = memchr(line, ':', len);
+    if (!colon) {
+        return -1;
+    }
+    size_t user_len = colon - line;
+    size_t pass_len = len - user_len - 1;
+    if (!user_len || user_len > sizeof(dp->out_user)
+            || !pass_len || pass_len > sizeof(dp->out_pass)) {
+        return -1;
+    }
+    memcpy(dp->out_user, line, user_len);
+    memcpy(dp->out_pass, colon + 1, pass_len);
+    dp->out_user_len = user_len;
+    dp->out_pass_len = pass_len;
+    return 0;
+}
+
+
+struct out_credentials {
+    const char *option;
+    struct out_credentials *next;
+    char user[255], pass[255];
+    uint8_t user_len, pass_len;
+};
+
+
+static int parse_args(int argc, char **argv, struct out_credentials **credentials)
 {
     int optc = sizeof(options)/sizeof(*options);
     for (int i = 0, e = optc; i < e; i++)
@@ -1299,24 +1410,14 @@ int parse_args(int argc, char **argv)
             const char *addr = optarg;
             const char *at = strrchr(addr, '@');
             dp->out_user_len = 0;
+            dp->out_pass_len = 0;
             if (at) {
-                static const char scheme[] = "socks5://";
-                if (strncmp(addr, scheme, sizeof(scheme) - 1)) {
+                static const char prefix[] = "socks5://-@";
+                if (strncmp(addr, prefix, sizeof(prefix) - 1)
+                        || at != addr + sizeof(prefix) - 2 || !at[1]) {
                     invalid = 1;
                     break;
                 }
-                const char *user = addr + sizeof(scheme) - 1;
-                const char *colon = memchr(user, ':', at - user);
-                if (!colon || colon == user || colon + 1 == at
-                        || colon - user > 255 || at - colon - 1 > 255
-                        || memchr(user, '@', colon - user) || !at[1]) {
-                    invalid = 1;
-                    break;
-                }
-                dp->out_user = user;
-                dp->out_user_len = colon - user;
-                dp->out_pass = colon + 1;
-                dp->out_pass_len = at - colon - 1;
                 addr = at + 1;
             }
             memset(&dp->out_addr, 0, sizeof(dp->out_addr));
@@ -1324,6 +1425,35 @@ int parse_args(int argc, char **argv)
             if (mode < 0 || (mode & OUT_SUPPORT) != mode || (at && mode)) {
                 invalid = 1;
                 break;
+            }
+            if (at) {
+                /* -B may replay an option from an earlier group. */
+                struct out_credentials *entry = *credentials;
+                while (entry && entry->option != optarg) {
+                    entry = entry->next;
+                }
+                if (entry) {
+                    memcpy(dp->out_user, entry->user, entry->user_len);
+                    memcpy(dp->out_pass, entry->pass, entry->pass_len);
+                    dp->out_user_len = entry->user_len;
+                    dp->out_pass_len = entry->pass_len;
+                } else {
+                    if (read_out_credentials(dp)) {
+                        fprintf(stderr, "--connect-to: expected a user:password line on stdin within 30 seconds\n");
+                        return -1;
+                    }
+                    entry = malloc(sizeof(*entry));
+                    if (!entry) {
+                        return -1;
+                    }
+                    memcpy(entry->user, dp->out_user, dp->out_user_len);
+                    memcpy(entry->pass, dp->out_pass, dp->out_pass_len);
+                    entry->user_len = dp->out_user_len;
+                    entry->pass_len = dp->out_pass_len;
+                    entry->option = optarg;
+                    entry->next = *credentials;
+                    *credentials = entry;
+                }
             }
             dp->out_type = mode ? mode : MODE_SOCKS5;
             params.delay_conn = 1;
@@ -1477,7 +1607,13 @@ int main(int argc, char **argv)
         }
     }
     
-    int status = parse_args(argc, argv);
+    struct out_credentials *credentials = NULL;
+    int status = parse_args(argc, argv, &credentials);
+    while (credentials) {
+        struct out_credentials *next = credentials->next;
+        free(credentials);
+        credentials = next;
+    }
     if (status) {
         clear_params(cmd_line, argv);
         return status - 1;
