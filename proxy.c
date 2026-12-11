@@ -44,6 +44,25 @@
 
 int server_fd;
 
+#ifndef _WIN32
+/*
+ * Wake pipe (pb1 patch). The worker blocks in epoll_wait; closing or
+ * shutting down the listening fd alone does NOT wake it when the interest
+ * list is otherwise idle, so the worker (and g_proxy_running) could stay
+ * alive forever and every later nativeStart died with "proxy already
+ * running" until the process was restarted. Writing one byte to the write
+ * end always produces an EPOLLIN event that ends the loop.
+ */
+int wake_fd = -1;
+
+static int on_wake(struct poolhd *pool, struct eval *val, int et) {
+    char buf[64];
+    while (read(val->fd, buf, sizeof(buf)) > 0) {}
+    pool->brk = 1;
+    return -1;
+}
+#endif
+
 static void on_cancel(int sig) {
     shutdown(server_fd, SHUT_RDWR);
 }
@@ -1026,10 +1045,35 @@ int start_event_loop(int srvfd)
         close(srvfd);
         return -1;
     }
+#ifndef _WIN32
+    /* Wake pipe so nativeStop/nativeForceClose can end this loop even when
+     * epoll_wait would otherwise block forever (see wake_fd above). */
+    int wake_pair[2] = {-1, -1};
+    int wake_rfd = -1;
+    if (pipe(wake_pair) == 0) {
+        fcntl(wake_pair[0], F_SETFL, O_NONBLOCK);
+        if (add_event(pool, &on_wake, wake_pair[0], POLLIN)) {
+            wake_fd = wake_pair[1];
+            wake_rfd = wake_pair[0];
+        } else {
+            close(wake_pair[0]);
+            close(wake_pair[1]);
+        }
+    }
+#endif
     loop_event(pool);
     
     LOG(LOG_S, "exit\n");
     destroy_pool(pool);
+#ifndef _WIN32
+    if (wake_rfd >= 0) {
+        close(wake_rfd);
+    }
+    if (wake_fd >= 0) {
+        close(wake_fd);
+        wake_fd = -1;
+    }
+#endif
     return 0;
 }
 
