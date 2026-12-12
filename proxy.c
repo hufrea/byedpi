@@ -1047,14 +1047,19 @@ int start_event_loop(int srvfd)
     }
 #ifndef _WIN32
     /* Wake pipe so nativeStop/nativeForceClose can end this loop even when
-     * epoll_wait would otherwise block forever (see wake_fd above). */
+     * epoll_wait would otherwise block forever (see wake_fd above). The read
+     * end is pool-owned: del_event (on_wake returns -1) or destroy_pool close
+     * it exactly once on every exit path, so cleanup must NOT close it again.
+     * A second close races with fd-number reuse: it either silently closes a
+     * live fd of another thread or trips fdsan when the new holder registered
+     * an owner tag (device crash 2026-12-12: fast on/off toggles aborted with
+     * "attempted to close fd N, expected to be unowned, actually owned by
+     * unique_fd" inside start_event_loop). */
     int wake_pair[2] = {-1, -1};
-    int wake_rfd = -1;
     if (pipe(wake_pair) == 0) {
         fcntl(wake_pair[0], F_SETFL, O_NONBLOCK);
         if (add_event(pool, &on_wake, wake_pair[0], POLLIN)) {
             wake_fd = wake_pair[1];
-            wake_rfd = wake_pair[0];
         } else {
             close(wake_pair[0]);
             close(wake_pair[1]);
@@ -1066,12 +1071,12 @@ int start_event_loop(int srvfd)
     LOG(LOG_S, "exit\n");
     destroy_pool(pool);
 #ifndef _WIN32
-    if (wake_rfd >= 0) {
-        close(wake_rfd);
-    }
-    if (wake_fd >= 0) {
-        close(wake_fd);
-        wake_fd = -1;
+    /* Unpublish before closing so wake_worker() cannot hand a stale write-end
+     * to a fd number that was already reused. */
+    int wfd = wake_fd;
+    wake_fd = -1;
+    if (wfd >= 0) {
+        close(wfd);
     }
 #endif
     return 0;
