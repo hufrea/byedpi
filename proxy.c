@@ -330,6 +330,11 @@ static int s5_get_addr(const char *buffer,
                 addr->in6.sin6_family = AF_INET6;
                 addr->in6.sin6_addr = r->dst.i6.ip;
             }
+            break;
+        
+        default:
+            LOG(LOG_E, "ss: unsupported address type: 0x%x\n", r->atp);
+            return -S_ER_ATP;
     }
     memcpy(&addr->in.sin_port, &buffer[o - 2], sizeof(uint16_t));
     return o;
