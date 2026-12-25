@@ -398,7 +398,10 @@ int parse_http(const char *buffer, size_t bsize, char **hs, uint16_t *port)
         return 0;
     }
     for (; isspace((unsigned char) *(l_end - 1)); l_end--);
-    
+
+    if (l_end <= host) {
+        return 0;
+    }
     const char *h_end = l_end - 1;
     while (isdigit((unsigned char) *--h_end));
     
