@@ -41,6 +41,7 @@
     #endif
 #endif
 
+int on_torst (struct poolhd *pool, struct eval *val);
 
 int server_fd;
 
@@ -673,6 +674,10 @@ int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
         LOG(LOG_S, "timeout (%u) (fd=%d)\n", val->to_count, val->fd);
         return on_timeout(pool, val);
     }
+	if (etype == POLLTIMEOUT && !pair->buff) {
+		LOG (LOG_S, "timeout (no rounds) (fd=%d)\n", val->fd);
+		return on_torst (pool, val);
+		}
     if (etype & POLLOUT || etype == POLLTIMEOUT) {
         LOG(LOG_S, "pollout (fd=%d)\n", val->fd);
         val = pair;

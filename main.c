@@ -46,6 +46,7 @@ fake_udp = {
 
 struct params params = {
     .await_int = 10,
+	.auto_reconnect = 1,
     
     .ipv6 = 1,
     .resolve = 1,

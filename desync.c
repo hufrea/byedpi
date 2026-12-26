@@ -673,6 +673,7 @@ ssize_t desync(struct poolhd *pool,
             return -1;
         }
     }
+    set_timer (pool, val, 1000);
     return n - offset;
 }
 

@@ -81,6 +81,9 @@ int handle_s5_user (struct poolhd *pool, struct eval *val, struct buffer *buff, 
 				case 'o': kind = DESYNC_OOB; break;
 				case 'q': kind = DESYNC_DISOOB; break;
 				case 'f': kind = DESYNC_FAKE; break;
+				case 'R':
+					val->retry_count = strtol (ss + 1, NULL, 10);
+					continue;
 				default:
 					LOG (LOG_E, "invalid username: %.*s\n", ul, buff->data + 2);
 					break;

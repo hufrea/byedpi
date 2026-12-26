@@ -89,6 +89,7 @@ struct eval {
     struct desync_params *dp;
     bool dp_own;
     uint64_t dp_mask;
+	int retry_count;
     int detect;
     bool mark; //
     int to_count; 

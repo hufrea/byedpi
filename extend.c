@@ -382,6 +382,10 @@ int on_trigger(int type, struct poolhd *pool, struct eval *val, bool client_aliv
         lav->dp->pri++;
     }
     if (!next) {
+		if (can_reconn && --lav->retry_count >= 0) {
+			LOG (LOG_S, "retry connect: %s\n", ADDR_STR);
+			return reconnect (pool, val);
+			}
         LOG(LOG_S, "unreach ip: %s\n", ADDR_STR);
         cache->dp_mask = 0;
         cache->detect = 0;
@@ -401,7 +405,7 @@ int on_trigger(int type, struct poolhd *pool, struct eval *val, bool client_aliv
 }
 
 
-static int on_torst(struct poolhd *pool, struct eval *val)
+int on_torst (struct poolhd *pool, struct eval *val)
 {
     if (on_trigger(DETECT_TORST, pool, val, 1) == 0) {
         return 0;
@@ -557,6 +561,8 @@ static void save_hostname(struct eval *client, const char *buffer, ssize_t n)
 static struct desync_params *find_dp(struct eval *client, 
         const char *buff, ssize_t n, const union sockaddr_u *dst)
 {
+	if (client->dp_own)
+		return client->dp;
     if (!buff && client->buff) {
         buff = client->buff->data;
         n = client->buff->lock;
