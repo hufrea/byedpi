@@ -743,8 +743,8 @@ int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
             val->to_count, val->fd, straddr(val->addr).s);
         return on_timeout(pool, val);
     }
-	if (etype == POLLTIMEOUT && !pair->buff) {
-		LOG (LOG_S, "timeout (no rounds) (fd=%d)\n", val->fd);
+	if (etype == POLLTIMEOUT && !pair->buff && !val->recv_count) {
+		LOG (LOG_S, "timeout (no rounds) (fd=%d, addr=%s)\n", val->fd, straddr (val->addr).s);
 		return on_torst (pool, val);
 		}
     if (etype & POLLOUT || etype == POLLTIMEOUT) {
