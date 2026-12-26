@@ -76,7 +76,7 @@ struct eval {
     struct eval *tv_next, *tv_prev;
     
     evcb_t after_conn_cb;
-    int conn_state;
+    struct socks_handshake *socks;
     
     struct eval *pair;
     struct buffer *buff, *sq_buff;

@@ -135,50 +135,153 @@ static struct elem_i *cache_add(
 }
 
 
-static int on_socks_recv(struct poolhd *pool, struct eval *val, int t)
+enum socks_stage {
+    SOCKS_METHOD, SOCKS_AUTH, SOCKS_CONNECT_HEADER, SOCKS_CONNECT_DOMAIN,
+    SOCKS_CONNECT_ADDRESS
+};
+
+struct socks_handshake {
+    enum socks_stage stage;
+    size_t length, offset;
+    uint8_t data[3 + 2 * 255];
+};
+
+
+static int socks_done(struct poolhd *pool, struct eval *val, int events)
 {
-    struct s5_req r = { 0 };
-    evcb_t ret = val->after_conn_cb;
-    
-    ssize_t n = recv(val->fd, (char *)&r, sizeof(r), 0);
-    if (n < 2) {
-        uniperror("socks recv");
-        return (ret)(pool, val, POLLERR);
-    }
-    if (r.ver != S_VER5 || r.cmd != S_ER_OK) {
-        LOG(LOG_E, "socks answer: %d\n", r.cmd);
-        return (ret)(pool, val, POLLERR);
-    }
-    if (val->conn_state != FLAG_S5) {
-        r.cmd = S_CMD_CONN;
-        int len = s5_set_addr((char *)&r, sizeof(r), &val->addr, 0);
-        
-        if (send(val->fd, (char *)&r, len, 0) < 0) {
-            uniperror("socks send");
-            return (ret)(pool, val, POLLERR);
-        }
-        val->conn_state = FLAG_S5;
-        return 0;
-    }
-    val->cb = ret;
-    return (ret)(pool, val, POLLOUT);
+    free(val->socks);
+    val->socks = 0;
+    val->cb = val->after_conn_cb;
+    return val->cb(pool, val, events);
 }
 
 
-static int on_socks_conn(struct poolhd *pool, struct eval *val, int t)
+static int on_socks_send(struct poolhd *pool, struct eval *val, int events);
+
+static int on_socks_recv(struct poolhd *pool, struct eval *val, int events)
 {
-    static const char data[] = { S_VER5, 0x01, S_AUTH_NONE };
-    
-    if (send(val->fd, (char *)data, sizeof(data), 0) < 0) {
-        uniperror("socks send");
-        return (val->after_conn_cb)(pool, val, POLLERR);
+    if (events & POLLERR) {
+        return socks_done(pool, val, POLLERR);
     }
-    if (mod_etype(pool, val, POLLIN)) {
-        uniperror("mod_etype");
+    struct socks_handshake *s = val->socks;
+    ssize_t n = recv(val->fd, (char *)s->data + s->offset, s->length - s->offset, 0);
+    if (n < 0 && (get_e() == EAGAIN || get_e() == EINTR)) {
+        return 0;
+    }
+    if (n <= 0) {
+        return socks_done(pool, val, POLLERR);
+    }
+    s->offset += n;
+    if (s->offset < s->length) {
+        return 0;
+    }
+
+    const struct desync_params *dp = val->pair->dp;
+    s->offset = 0;
+    switch (s->stage) {
+    case SOCKS_METHOD:
+        if (s->data[0] != S_VER5 ||
+                s->data[1] != (dp->out_user_len ? S_AUTH_USERPASS : S_AUTH_NONE)) {
+            break;
+        }
+        if (dp->out_user_len) {
+            s->stage = SOCKS_AUTH;
+            s->data[0] = 1;
+            s->data[1] = dp->out_user_len;
+            memcpy(s->data + 2, dp->out_user, dp->out_user_len);
+            s->data[2 + dp->out_user_len] = dp->out_pass_len;
+            memcpy(s->data + 3 + dp->out_user_len, dp->out_pass, dp->out_pass_len);
+            s->length = 3 + dp->out_user_len + dp->out_pass_len;
+            return on_socks_send(pool, val, POLLOUT);
+        }
+        goto send_connect;
+    case SOCKS_AUTH:
+        if (s->data[0] != 1 || s->data[1] != 0) {
+            LOG(LOG_E, "upstream SOCKS5 authentication failed\n");
+            break;
+        }
+    send_connect:
+        s->stage = SOCKS_CONNECT_HEADER;
+        s->data[0] = S_VER5;
+        s->data[1] = S_CMD_CONN;
+        s->data[2] = 0;
+        s->length = s5_set_addr((char *)s->data, sizeof(s->data), &val->addr, 0);
+        return on_socks_send(pool, val, POLLOUT);
+    case SOCKS_CONNECT_HEADER:
+        if (s->data[0] != S_VER5 || s->data[1] != S_ER_OK || s->data[2] != 0) {
+            break;
+        }
+        switch (s->data[3]) {
+        case S_ATP_I4:
+            s->length = S_SIZE_I4 - 4;
+            break;
+        case S_ATP_I6:
+            s->length = S_SIZE_I6 - 4;
+            break;
+        case S_ATP_ID:
+            s->stage = SOCKS_CONNECT_DOMAIN;
+            s->length = 1;
+            return 0;
+        default:
+            return socks_done(pool, val, POLLERR);
+        }
+        s->stage = SOCKS_CONNECT_ADDRESS;
+        return 0;
+    case SOCKS_CONNECT_DOMAIN:
+        if (!s->data[0]) {
+            break;
+        }
+        s->length = s->data[0] + 2;
+        s->stage = SOCKS_CONNECT_ADDRESS;
+        return 0;
+    case SOCKS_CONNECT_ADDRESS:
+        return socks_done(pool, val, POLLOUT);
+    }
+    return socks_done(pool, val, POLLERR);
+}
+
+
+static int on_socks_send(struct poolhd *pool, struct eval *val, int events)
+{
+    if (events & POLLERR) {
+        return socks_done(pool, val, POLLERR);
+    }
+    struct socks_handshake *s = val->socks;
+    ssize_t n = send(val->fd, (char *)s->data + s->offset, s->length - s->offset, 0);
+    if (n < 0 && (get_e() == EAGAIN || get_e() == EINTR)) {
+        n = 0;
+    }
+    if (n < 0) {
+        return socks_done(pool, val, POLLERR);
+    }
+    s->offset += n;
+    if (s->offset < s->length) {
+        val->cb = &on_socks_send;
+        return mod_etype(pool, val, POLLOUT);
+    }
+    s->offset = 0;
+    s->length = s->stage == SOCKS_CONNECT_HEADER ? 4 : 2;
+    val->cb = &on_socks_recv;
+    return mod_etype(pool, val, POLLIN);
+}
+
+
+static int on_socks_conn(struct poolhd *pool, struct eval *val, int events)
+{
+    if (events & POLLERR) {
+        return socks_done(pool, val, POLLERR);
+    }
+    struct socks_handshake *s = calloc(1, sizeof(*s));
+    if (!s) {
         return -1;
     }
-    val->cb = &on_socks_recv;
-    return 0;
+    val->socks = s;
+    s->stage = SOCKS_METHOD;
+    s->data[0] = S_VER5;
+    s->data[1] = 1;
+    s->data[2] = val->pair->dp->out_user_len ? S_AUTH_USERPASS : S_AUTH_NONE;
+    s->length = 3;
+    return on_socks_send(pool, val, events);
 }
 
 
