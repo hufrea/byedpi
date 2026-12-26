@@ -41,6 +41,7 @@
     #endif
 #endif
 
+int on_torst (struct poolhd *pool, struct eval *val);
 
 #define RFD_COUNT 2
 
@@ -180,10 +181,13 @@ static int auth_socks5(int fd, const char *buffer, ssize_t n)
         return -1;
     }
     uint8_t c = S_AUTH_BAD;
-    for (long i = 2; i < n; i++)
-        if (buffer[i] == S_AUTH_NONE) {
+    for (long i = 2; i < n; i++) {
+        if (buffer[i] == S_AUTH_NONE)
             c = S_AUTH_NONE;
-            break;
+        if (buffer [i] == S_AUTH_USER) {
+        	c = S_AUTH_USER;
+        	break;
+        	}
         }
     uint8_t a[2] = { S_VER5, c };
     if (send(fd, (char *)a, sizeof(a), 0) < 0) {
@@ -739,6 +743,10 @@ int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
             val->to_count, val->fd, straddr(val->addr).s);
         return on_timeout(pool, val);
     }
+	if (etype == POLLTIMEOUT && !pair->buff && !val->recv_count) {
+		LOG (LOG_S, "timeout (no rounds) (fd=%d, addr=%s)\n", val->fd, straddr (val->addr).s);
+		return on_torst (pool, val);
+		}
     if (etype & POLLOUT || etype == POLLTIMEOUT) {
         LOG(LOG_L, "pollout (fd=%d)\n", val->fd);
         val = pair;
@@ -919,17 +927,39 @@ static int save_buffer(struct poolhd *pool,
     return 0;
 }
 
+int handle_s5_user (struct poolhd *pool, struct eval *val, struct buffer *buff, ssize_t n, union sockaddr_u *dst);
 
 static int handle_s5(struct poolhd *pool, struct eval *val, 
             struct buffer *buff, ssize_t n, union sockaddr_u *dst)
 {
     if (val->flag != FLAG_S5) {
-        if (auth_socks5(val->fd, buff->data, n)) {
-            return -1;
-        }
-        val->flag = FLAG_S5;
-        return 0;
-    }
+	    if (n <= 2 || (uint8_t) buff->data [1] != (n - 2))
+	        return -1;
+	    uint8_t c = S_AUTH_BAD;
+	    for (long i = 2; i < n; ++i) {
+	        if (buff->data [i] == S_AUTH_NONE)
+	            c = S_AUTH_NONE;
+	        if (buff->data [i] == S_AUTH_USER) {
+	        	c = S_AUTH_USER;
+	        	break;
+	        	}
+	        }
+	    uint8_t a [2] = { S_VER5, c };
+	    if (send (val->fd, (char *) a, sizeof (a), 0) < 0) {
+	        uniperror("send");
+	        return -1;
+	    	}
+	    switch (c) {
+	    	case S_AUTH_USER:
+	    		val->flag = FLAG_S5_USR;
+	    		return 0;
+	    	case S_AUTH_NONE:
+				val->flag = FLAG_S5;
+				return 0;
+	    	default:
+	    		return -1;
+	    	}
+		}
     if (n < S_SIZE_MIN) {
         LOG(LOG_E, "ss: request too small (%zd)\n", n);
         return -1;
@@ -977,7 +1007,12 @@ int on_request(struct poolhd *pool, struct eval *val, int et)
     int error = 0;
     bool skip_conn = 0;
     
-    if ((params.mode & MODE_SOCKS5) && *buff->data == S_VER5) {
+	if (val->flag == FLAG_S5_USR && *buff->data == 0x01) {
+        if ((error = handle_s5_user (pool, val, buff, n, &dst)) > 0)
+            return -1;
+        skip_conn = 1;
+		}
+    else if ((params.mode & MODE_SOCKS5) && *buff->data == S_VER5) {
         if ((error = handle_s5(pool, val, buff, n, &dst)) > 0) {
             return -1;
         }
