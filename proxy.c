@@ -43,11 +43,34 @@
 
 int on_torst (struct poolhd *pool, struct eval *val);
 
-int server_fd;
+#define RFD_COUNT 2
+
+int server_fd, res_fds[RFD_COUNT];
 
 static void on_cancel(int sig) {
     shutdown(server_fd, SHUT_RDWR);
 }
+
+static int accept_close(int fd)
+{
+    #ifndef _WIN32
+    for (size_t i = 0; i < RFD_COUNT; i++) {
+        if (res_fds[i] > 0) close(res_fds[i]);
+    }
+    if (fd > 0) {
+        int c = accept(fd, 0, 0);
+        if (c > 0) 
+            close(c);
+        else if (errno != EAGAIN) 
+            return -1;
+    }
+    for (size_t i = 0; i < RFD_COUNT; i++) {
+        res_fds[i] = dup(0);
+    }
+    #endif
+    return 0;
+}
+
 
 void dump_all_cache(void);
 
@@ -311,6 +334,11 @@ static int s5_get_addr(const char *buffer,
                 addr->in6.sin6_family = AF_INET6;
                 addr->in6.sin6_addr = r->dst.i6.ip;
             }
+            break;
+        
+        default:
+            LOG(LOG_E, "ss: unsupported address type: 0x%x\n", r->atp);
+            return -S_ER_ATP;
     }
     memcpy(&addr->in.sin_port, &buffer[o - 2], sizeof(uint16_t));
     return o;
@@ -348,12 +376,52 @@ int s5_set_addr(char *buffer, size_t n,
 }
 
 
+static int connect_target(
+        const char *buff, size_t n, char **hs, uint16_t *port)
+{
+    const char *end = buff + n, *host = buff + 8;
+    
+    if (n < 10 || memcmp(buff, "CONNECT ", 8)) {
+        return 0;
+    }
+    const char *t_end = memchr(host, ' ', end - host);
+    if (!t_end) {
+        return 0;
+    }
+    const char *colon = t_end;
+    while (--colon > host && *colon >= '0' && *colon <= '9');
+    
+    if (*colon != ':' || colon + 1 == t_end) {
+        return 0;
+    }
+    char *e;
+    long i = strtol(colon + 1, &e, 10);
+    if (i <= 0 || i > 0xffff || e != t_end) {
+        return 0;
+    }
+    const char *h_end = colon;
+    if (*host == '[') {
+        if (h_end - host < 2 || h_end[-1] != ']') {
+            return 0;
+        }
+        host++;
+        h_end--;
+    }
+    *hs = (char *)host;
+    *port = i;
+    return h_end - host;
+}
+
+
 static int http_get_addr(
         const char *buff, size_t n, union sockaddr_u *dst)
 {
     char *host = 0;
     uint16_t port = 0;
-    int host_len = parse_http(buff, n, &host, &port);
+    int host_len = connect_target(buff, n, &host, &port);
+    if (!host_len) {
+        host_len = parse_http(buff, n, &host, &port);
+    }
     
     if (host_len < 3 || host_len > 255) {
         return -1;
@@ -385,14 +453,14 @@ static int tls_get_addr(
 }
 
     
-static int remote_sock(union sockaddr_u *dst, int type)
+static int remote_sock(const union sockaddr_u *src, union sockaddr_u *dst, int type)
 {
-    if (params.baddr.sa.sa_family == AF_INET6) {
+    if (src->sa.sa_family == AF_INET6) {
         map_fix(dst, 6);
     } else {
         map_fix(dst, 0);
     }
-    if (dst->sa.sa_family != params.baddr.sa.sa_family) {
+    if (dst->sa.sa_family != src->sa.sa_family) {
         LOG(LOG_E, "different addresses family\n");
         return -1;
     }
@@ -414,23 +482,23 @@ static int remote_sock(union sockaddr_u *dst, int type)
             return -1;
         }
     }
-    if (bind(sfd, (struct sockaddr *)&params.baddr, 
-            SA_SIZE(&params.baddr)) < 0) {
-        uniperror("bind");  
-        close(sfd);
-        return -1;
-    }
     return sfd;
 }
 
 
 int create_conn(struct poolhd *pool,
-        struct eval *val, const union sockaddr_u *dst, evcb_t next)
+        struct eval *val, 
+        const union sockaddr_u *src,
+        const union sockaddr_u *dst, evcb_t next)
 {
     union sockaddr_u addr = *dst;
     
-    int sfd = remote_sock(&addr, SOCK_STREAM);
+    int sfd = remote_sock(src, &addr, SOCK_STREAM);
     if (sfd < 0) {
+        return -1;
+    }
+    if (bind(sfd, (struct sockaddr *)src, SA_SIZE(src)) < 0) {
+        uniperror("bind");
         return -1;
     }
     #ifdef __linux__
@@ -458,18 +526,16 @@ int create_conn(struct poolhd *pool,
         close(sfd);
         return -1;
     }
-    if (LOG_ENABLED) {
-        INIT_ADDR_STR((*dst));
-        LOG(LOG_S, "new conn: fd=%d, pair=%d, addr=%s:%d\n", 
-            sfd, val->fd, ADDR_STR, ntohs(dst->in.sin_port));
-    }
+    LOG(LOG_S, "new conn: fd=%d, pair=%d, addr=%s:%d\n", 
+        sfd, val->fd, straddr(*dst).s, ntohs(dst->in.sin_port));
+    
     int status = connect(sfd, &addr.sa, SA_SIZE(&addr));
     if (status == 0 && params.tfo) {
         LOG(LOG_S, "TFO supported!\n");
     }
     if (status < 0 && 
             get_e() != EINPROGRESS && get_e() != EAGAIN) {
-        uniperror("connect");
+        LOG(LOG_E, "connect: %s (addr=%s)\n", strerr(get_e()).s, straddr(addr).s);
         close(sfd);
         return -1;
     }
@@ -500,7 +566,7 @@ static int udp_associate(struct poolhd *pool,
 {
     union sockaddr_u addr = *dst;
     
-    int ufd = remote_sock(&addr, SOCK_DGRAM);
+    int ufd = remote_sock(&params.baddr, &addr, SOCK_DGRAM);
     if (ufd < 0) {
         return -1;
     }
@@ -536,11 +602,9 @@ static int udp_associate(struct poolhd *pool,
         close(cfd);
         return -1;
     }
-    if (LOG_ENABLED) {
-        INIT_ADDR_STR((*dst));
-        LOG(LOG_S, "udp associate: fds=%d,%d,%d addr=%s:%d\n", 
-            ufd, cfd, val->fd, ADDR_STR, ntohs(dst->in.sin_port));
-    }
+    LOG(LOG_S, "udp associate: fds=%d,%d,%d addr=%s:%d\n", 
+        ufd, cfd, val->fd, straddr(*dst).s, ntohs(dst->in.sin_port));
+
     val->cb = &on_ignore;
     val->pair = client;
     client->pair = pair;
@@ -599,7 +663,6 @@ static inline int transp_conn(struct poolhd *pool, struct eval *val)
     }
     int error = connect_hook(pool, val, &remote, &on_connect);
     if (error) {
-        uniperror("connect_hook");
         return -1;
     }
     return 0;
@@ -620,13 +683,18 @@ static int on_accept(struct poolhd *pool, struct eval *val, int et)
         #endif
         if (c < 0) {
             if (get_e() == EAGAIN ||
-                    get_e() == EINPROGRESS)
+                    get_e() == EINPROGRESS) {
                 break;
+            }
             uniperror("accept");
+            if (get_e() == EMFILE
+                && accept_close(val->fd) > -1) {
+                    break;
+            }
             pool->brk = 1;
             return -1;
         }
-        LOG(LOG_S, "accept: fd=%d\n", c);
+        LOG(LOG_S, "accept: fd=%d, from=%s\n", c, straddr(client).s);
         #ifndef __linux__
         #ifdef _WIN32
         unsigned long mode = 1;
@@ -670,8 +738,9 @@ int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
     bool wait = false;
     struct eval *pair = val->pair;
     
-    if (etype == POLLTIMEOUT && !pair->buff && val->round_count) {
-        LOG(LOG_S, "timeout (%u) (fd=%d)\n", val->to_count, val->fd);
+    if (etype == POLLTIMEOUT && val->tv_type == TV_TIMEOUT) {
+        LOG(LOG_S, "timeout (%u) (fd=%d, addr=%s)\n", 
+            val->to_count, val->fd, straddr(val->addr).s);
         return on_timeout(pool, val);
     }
 	if (etype == POLLTIMEOUT && !pair->buff) {
@@ -679,7 +748,7 @@ int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
 		return on_torst (pool, val);
 		}
     if (etype & POLLOUT || etype == POLLTIMEOUT) {
-        LOG(LOG_S, "pollout (fd=%d)\n", val->fd);
+        LOG(LOG_L, "pollout (fd=%d)\n", val->fd);
         val = pair;
         pair = val->pair;
     }
@@ -805,9 +874,8 @@ int on_udp_tunnel(struct poolhd *pool, struct eval *val, int et)
                 if (params.baddr.sa.sa_family != addr.sa.sa_family) {
                     return -1;
                 }
-                INIT_ADDR_STR((addr));
                 LOG(LOG_S, "udp addr: fd=%d, addr=%s:%d\n", 
-                    val->fd, ADDR_STR, ntohs(addr.in.sin_port));
+                    val->fd, straddr(addr).s, ntohs(addr.in.sin_port));
                     
                 if (connect(pair->fd, &addr.sa, SA_SIZE(&addr)) < 0) {
                     uniperror("connect");
@@ -1008,13 +1076,14 @@ int on_connect(struct poolhd *pool, struct eval *val, int et)
             uniperror("getsockopt SO_ERROR");
             return -1;
         }
+        LOG(LOG_E, "connect: %s (addr=%s)\n", strerr(error).s, straddr(val->addr).s);
         if (!error) error = ECONNREFUSED;
         
         switch (error) {
         case ECONNRESET:
         case ECONNREFUSED:
         case ETIMEDOUT:
-        //case EHOSTUNREACH:
+        case EHOSTUNREACH:
             if (on_connerr(pool, val) == 0) {
                 return 0;
             }
@@ -1108,6 +1177,8 @@ int run(const union sockaddr_u *srv)
     #ifdef SIGHUP
     signal(SIGHUP, on_hup);
     #endif
+    
+    accept_close(0);
     
     int fd = listen_socket(srv);
     if (fd < 0) {

@@ -176,7 +176,7 @@ static int remove_ks_group(char *buffer,
     ssize_t g_offs = ks_offs + 4 + 2;
     while (g_offs + 4 < ks_offs + 4 + ks_sz) {
         uint16_t g_sz = ANTOHS(buffer, g_offs + 2);
-        if (ks_offs + 4 + g_sz > n) {
+        if (g_offs + 4 + g_sz > n) {
             return 0;
         }
         uint16_t g_tp = ANTOHS(buffer, g_offs);
@@ -398,7 +398,10 @@ int parse_http(const char *buffer, size_t bsize, char **hs, uint16_t *port)
         return 0;
     }
     for (; isspace((unsigned char) *(l_end - 1)); l_end--);
-    
+
+    if (l_end <= host) {
+        return 0;
+    }
     const char *h_end = l_end - 1;
     while (isdigit((unsigned char) *--h_end));
     
@@ -611,7 +614,7 @@ void randomize_tls(char *buffer, ssize_t n)
     ssize_t g_offs = ks_offs + 4 + 2;
     while (g_offs + 4 < ks_offs + 4 + ks_sz) {
         uint16_t g_sz = ANTOHS(buffer, g_offs + 2);
-        if (ks_offs + 4 + g_sz > n) {
+        if (g_offs + 4 + g_sz > n) {
             return;
         }
         gen_rand_array(buffer + g_offs + 4, g_sz);
