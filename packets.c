@@ -338,6 +338,20 @@ bool is_tls_chello(const char *buffer, size_t bsize)
 }
 
 
+size_t tls_ccs_len(const char *buffer, size_t bsize)
+{
+    if (bsize < 6 || ANTOHS(buffer, 0) != 0x1403) {
+        return 0;
+    }
+    size_t n = 5 + ANTOHS(buffer, 3);
+    
+    if (n >= bsize || !is_tls_chello(buffer + n, bsize - n)) {
+        return 0;
+    }
+    return n;
+}
+
+
 int parse_tls(const char *buffer, size_t bsize, char **hs)
 {
     if (!is_tls_chello(buffer, bsize)) {

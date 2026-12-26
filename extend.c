@@ -695,7 +695,20 @@ ssize_t tcp_send_hook(struct poolhd *pool,
             return -1;
         }
         int r = client->round_count;
-        if (!check_round(client->dp->rounds, r)) {
+        int *nr = client->dp->rounds;
+        bool retry = 0;
+        
+        // ClientHello again after HelloRetryRequest
+        if (r > 1 && check_round(nr, 1)) {
+            size_t ccs = tls_ccs_len(buff->data, *n);
+            retry = is_tls_chello(buff->data + ccs, *n - ccs);
+            
+            if (retry && !off) {
+                client->round_sent = 0;
+                client->part_sent = 0;
+            }
+        }
+        if (!check_round(nr, r) && !retry) {
             skip = 1;
         }
         else {

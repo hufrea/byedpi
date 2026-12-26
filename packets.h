@@ -33,6 +33,8 @@ int change_tls_sni(const char *host, char *buffer, ssize_t bsize, ssize_t nn);
 
 bool is_tls_chello(const char *buffer, size_t bsize);
 
+size_t tls_ccs_len(const char *buffer, size_t bsize);
+
 int parse_tls(const char *buffer, size_t bsize, char **hs);
 
 bool is_http(const char *buffer, size_t bsize);

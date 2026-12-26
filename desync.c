@@ -532,19 +532,23 @@ ssize_t desync(struct poolhd *pool,
     ssize_t skip = val->pair->round_sent;
     unsigned int part_skip = val->pair->part_sent;
     
+    size_t ccs = tls_ccs_len(buffer, *np);
+    
     if (!skip && LOG_ENABLED) {
-        init_proto_info(buffer, *np, &info);
+        init_proto_info(buffer + ccs, *np - ccs, &info);
         
         if (info.host_pos) {
             LOG(LOG_S, "host: %.*s (%d)\n",
-                info.host_len, buffer + info.host_pos, info.host_pos);
+                info.host_len, buffer + ccs + info.host_pos, info.host_pos);
         } else {
             INIT_HEX_STR(buffer, (*np > 16 ? 16 : *np));
             LOG(LOG_S, "bytes: %s (%zd)\n", HEX_STR, *np);
         }
     }
     if (!skip) {
-        tamp(buffer, bfsize, np, &dp, &info);
+        ssize_t tn = *np - ccs;
+        tamp(buffer + ccs, bfsize - ccs, &tn, &dp, &info);
+        *np = tn + ccs;
     }
     ssize_t n = *np;
     
@@ -561,7 +565,11 @@ ssize_t desync(struct poolhd *pool,
         }
         curr_part++;
         
-        long pos = gen_offset(part.pos, part.flag, buffer, n, lp, &info);
+        long pos = gen_offset(part.pos, part.flag, 
+            buffer + ccs, n - ccs, lp > (long )ccs ? lp - ccs : 0, &info);
+        if (pos >= 0) {
+            pos += ccs;
+        }
         pos += (long )part.s * (part.r - r);
         
         if (((skip && pos < skip) 
@@ -588,7 +596,8 @@ ssize_t desync(struct poolhd *pool,
         switch (part.m) {
             #ifdef FAKE_SUPPORT
             case DESYNC_FAKE:;
-                struct packet pkt = get_tcp_fake(buffer, n, &info, &dp);
+                struct packet pkt = get_tcp_fake(
+                    buffer + ccs, n - ccs, &info, &dp);
                 if (!pkt.data) {
                     return -1;
                 }
